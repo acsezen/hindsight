@@ -218,7 +218,7 @@ interface ToolExecutionOptions {
 
 export interface NativeMemoryAgent<T extends { name: string }> {
   id?: string;
-  tools: T[];
+  tools?: ReadonlyArray<T | Record<string, unknown>>;
   toolDefinitions?: MemoryToolDefinition[];
   toolMap?: Map<string, T>;
   toolRegistry?: {
@@ -226,6 +226,18 @@ export interface NativeMemoryAgent<T extends { name: string }> {
     delete(name: string): unknown;
     values?(): Iterable<MemoryToolDefinition>;
   };
+}
+
+/** Existing named tools on any surface of an agent, ignoring unnamed provider-native entries. */
+function existingToolNames<T extends { name: string }>(agent: NativeMemoryAgent<T>): Set<string> {
+  const names = new Set<string>();
+  for (const tool of agent.tools ?? []) {
+    const name = (tool as { name?: unknown } | null | undefined)?.name;
+    if (typeof name === "string" && name.length > 0) names.add(name);
+  }
+  for (const tool of agent.toolDefinitions ?? []) names.add(tool.name);
+  for (const tool of agent.toolRegistry?.values?.() ?? []) names.add(tool.name);
+  return names;
 }
 
 /** The primary and its reachable (post-pruning) connected agents, without subagents. */
@@ -267,6 +279,7 @@ export class LibreChatMemory {
     {
       request: object;
       session: MemorySession;
+      agentId: string;
       names: Set<string>;
       tools: Set<{ name: string }>;
     }
@@ -968,31 +981,40 @@ export class LibreChatMemory {
     // Every agent passes through this loop, permitted or not, so a reused agent
     // object loses tools bound by an earlier request.
     for (const agent of agents) {
-      const permitted = allowed === true && this.agentAllowed(request, agent);
+      const agentId =
+        allowed === true &&
+        this.agentAllowed(request, agent) &&
+        typeof agent.id === "string" &&
+        agent.id.length > 0
+          ? agent.id
+          : undefined;
       const previous = this.attachedAgents.get(agent);
-      if (previous?.request === request && previous.session === session && permitted) continue;
+      if (
+        agentId !== undefined &&
+        previous?.request === request &&
+        previous.session === session &&
+        previous.agentId === agentId
+      ) {
+        continue;
+      }
       if (previous) {
-        agent.tools = agent.tools.filter((tool) => !previous.tools.has(tool));
         agent.toolDefinitions = agent.toolDefinitions?.filter(
           (tool) => !previous.names.has(tool.name)
         );
-        for (const name of previous.names) {
-          agent.toolMap?.delete(name);
-          agent.toolRegistry?.delete(name);
+        for (const name of previous.names) agent.toolRegistry?.delete(name);
+        const previousAgents = this.requestAgents.get(previous.request);
+        if (previousAgents?.get(previous.agentId) === agent) {
+          previousAgents.delete(previous.agentId);
         }
         this.attachedAgents.delete(agent);
       }
-      if (!session || !permitted) continue;
+      if (!session || !agentId) continue;
       const definitions = session.memory.tools(
         { userId: session.user.id, hindsightEnabled: true },
         inspect,
         session.signal
       );
-      const names = new Set([
-        ...agent.tools.map((tool) => tool.name),
-        ...(agent.toolDefinitions ?? []).map((tool) => tool.name),
-        ...[...(agent.toolRegistry?.values?.() ?? [])].map((tool) => tool.name),
-      ]);
+      const names = existingToolNames(agent);
       if (definitions.some((tool) => names.has(tool.name))) {
         throw new MemoryError("hindsight_tool_name_conflict");
       }
@@ -1021,29 +1043,30 @@ export class LibreChatMemory {
           },
         })
       );
-      agent.tools = [...agent.tools, ...native];
       const serializable = definitions.map(({ name, description, parameters }) => ({
         name,
         description,
         parameters,
       }));
+      // Register only on LibreChat's event-driven schema surfaces (toolDefinitions +
+      // toolRegistry). In event-driven mode AgentContext appends agent.tools unfiltered
+      // (reserved for provider-native tools like googleSearch), and ToolNode executes
+      // host tools exclusively through ON_TOOL_EXECUTE -> wrapToolExecution.
       agent.toolDefinitions = [...(agent.toolDefinitions ?? []), ...serializable];
-      for (const tool of native) agent.toolMap?.set(tool.name, tool);
       for (const definition of serializable) agent.toolRegistry?.set(definition.name, definition);
       this.attachedAgents.set(agent, {
         request,
         session,
+        agentId,
         names: new Set(native.map((tool) => tool.name)),
         tools: new Set(native),
       });
-      if (agent.id) {
-        let agentsById = this.requestAgents.get(request);
-        if (!agentsById) {
-          agentsById = new Map();
-          this.requestAgents.set(request, agentsById);
-        }
-        agentsById.set(agent.id, agent);
+      let agentsById = this.requestAgents.get(request);
+      if (!agentsById) {
+        agentsById = new Map();
+        this.requestAgents.set(request, agentsById);
       }
+      agentsById.set(agentId, agent);
     }
   }
 
