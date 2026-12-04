@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { DynamicStructuredTool } from "@librechat/agents/langchain/tools";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,6 +7,7 @@ import { join } from "node:path";
 import { MongoClient } from "mongodb";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   HINDSIGHT_TOOL,
   HindsightMemory,
@@ -929,6 +931,24 @@ describe("LibreChat native request bridge", () => {
     expect(existing).toHaveLength(1);
   });
 
+  async function loadBoundTool(
+    instance: LibreChatMemory,
+    request: object,
+    agentId: string,
+    name: string
+  ): Promise<DynamicStructuredTool> {
+    const options = {
+      loadTools: async (_names: string[], _agentId?: string) => ({
+        loadedTools: [] as DynamicStructuredTool[],
+      }),
+    };
+    instance.wrapToolExecution(request, options);
+    const { loadedTools } = await options.loadTools([name], agentId);
+    const found = loadedTools.find((tool) => tool.name === name);
+    if (!found) throw new Error(`missing bound tool ${name}`);
+    return found;
+  }
+
   it("resolves request-and-agent-bound tools through the upstream execution loader", async () => {
     const agent: NativeMemoryAgent<DynamicStructuredTool> = { id: "primary", tools: [] };
     const { instance, request, input } = await bridge(agent);
@@ -940,10 +960,12 @@ describe("LibreChat native request bridge", () => {
       () => {},
       true
     );
+    expect(agent.tools).toEqual([]);
+    expect(agent.toolDefinitions).toHaveLength(8);
     const ordinary = new DynamicStructuredTool({
       name: "ordinary",
       description: "Existing host tool",
-      schema: agent.tools[0].schema,
+      schema: z.object({ query: z.string() }),
       func: async () => "ordinary result",
     });
     const configurable = { untouched: true };
@@ -1008,33 +1030,123 @@ describe("LibreChat native request bridge", () => {
 
   it("fails closed on executable and schema name collisions", async () => {
     const agent: NativeMemoryAgent<DynamicStructuredTool> = { id: "primary", tools: [] };
+    const collidingTool = new DynamicStructuredTool({
+      name: "hindsight_recall",
+      description: "Conflicting tool",
+      schema: z.object({ query: z.string() }),
+      func: async () => "conflict",
+    });
     const collisions: NativeMemoryAgent<DynamicStructuredTool>[] = [
       { id: "collision-definitions", tools: [] },
       { id: "collision-registry", tools: [] },
+      { id: "collision-tools", tools: [collidingTool] },
     ];
     const { instance, request, input } = await bridge(agent, collisions);
     await instance.prepare(input);
     const factory = (tool: MemoryTool) => new DynamicStructuredTool(tool);
     instance.attachTools(request, [agent], factory, () => {}, true);
     const options = {
-      loadTools: async (_names: string[], _agentId?: string) => ({ loadedTools: [agent.tools[0]] }),
+      loadTools: async (_names: string[], _agentId?: string) => ({ loadedTools: [collidingTool] }),
     };
     instance.wrapToolExecution(request, options);
     await expect(options.loadTools(["hindsight_recall"], "primary")).rejects.toThrow(
       "hindsight_tool_name_conflict"
     );
-    for (const [index, registry] of [false, true].entries()) {
-      const definition = agent.toolDefinitions![0];
-      const collision = Object.assign(
-        collisions[index],
-        registry
-          ? { toolRegistry: new Map([[definition.name, definition]]) }
-          : { toolDefinitions: [definition] }
-      );
+    const definition = agent.toolDefinitions![0];
+    collisions[0].toolDefinitions = [definition];
+    collisions[1].toolRegistry = new Map([[definition.name, definition]]);
+    for (const collision of collisions) {
       expect(() => instance.attachTools(request, [collision], factory, () => {}, true)).toThrow(
         "hindsight_tool_name_conflict"
       );
     }
+  });
+
+  it("binds each Hindsight tool once in LibreChat StandardGraph alongside provider-native tools", async () => {
+    const { Providers, StandardGraph } = createRequire(import.meta.url)("@librechat/agents") as {
+      Providers: { VERTEXAI: string };
+      StandardGraph: new (config: unknown) => {
+        agentContexts: Map<string, { getToolsForBinding(): Array<Record<string, unknown>> }>;
+      };
+    };
+    const providerTool = { googleSearch: {} };
+    const webSearch: MemoryToolDefinition = {
+      name: "web_search",
+      description: "Search the web",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string", description: "Search query" } },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    };
+    const registry = new Map<string, MemoryToolDefinition>([["web_search", webSearch]]);
+    const agent: NativeMemoryAgent<DynamicStructuredTool> = {
+      id: "primary",
+      tools: [providerTool],
+      toolDefinitions: [webSearch],
+      toolRegistry: registry,
+    };
+    const { instance, request, input } = await bridge(agent);
+    await instance.prepare(input);
+    instance.attachTools(
+      request,
+      [agent],
+      (tool) => new DynamicStructuredTool(tool),
+      () => {},
+      true
+    );
+    expect(agent.tools).toEqual([providerTool]);
+    expect(agent.toolDefinitions).toHaveLength(9);
+    expect(registry.size).toBe(9);
+
+    const graph = new StandardGraph({
+      runId: "vertex-dedup-regression",
+      agents: [
+        {
+          agentId: "primary",
+          provider: Providers.VERTEXAI,
+          clientOptions: { model: "gemini-4-neon" },
+          tools: agent.tools,
+          toolDefinitions: agent.toolDefinitions,
+          toolRegistry: registry,
+        },
+      ],
+    });
+    const bound = graph.agentContexts.get("primary")?.getToolsForBinding() ?? [];
+    const named = bound
+      .map((entry) => (typeof entry.name === "string" ? entry.name : undefined))
+      .filter((name): name is string => name !== undefined);
+    expect(named).toHaveLength(9);
+    expect(new Set(named).size).toBe(named.length);
+    expect(named).toContain("web_search");
+    expect(named).toContain("hindsight_recall");
+    expect(bound.filter((entry) => "googleSearch" in entry)).toHaveLength(1);
+  });
+
+  it("skips agents without a non-empty id so uncallable tool schemas are never exposed", async () => {
+    const registry = new Map<string, MemoryToolDefinition>();
+    const nameless: NativeMemoryAgent<DynamicStructuredTool> = {
+      id: "",
+      tools: [],
+      toolDefinitions: [],
+      toolRegistry: registry,
+    };
+    const { instance, request, input } = await bridge(nameless);
+    const context = await instance.prepare(input);
+    instance.attachTools(
+      request,
+      [nameless],
+      (tool) => new DynamicStructuredTool(tool),
+      () => {},
+      true
+    );
+    expect(nameless.toolDefinitions).toHaveLength(0);
+    expect(registry.size).toBe(0);
+    const parts: string[] = [];
+    instance.appendAgentContext(request, nameless, context, parts, new Set(), []);
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).not.toContain("<hindsight-knowledge>");
   });
 
   it("propagates the SDK per-call abort signal into the Hindsight request", async () => {
@@ -1050,7 +1162,7 @@ describe("LibreChat native request bridge", () => {
     );
     delayReflect = true;
     const controller = new AbortController();
-    const tool = agent.tools.find((entry) => entry.name === "hindsight_reflect")!;
+    const tool = await loadBoundTool(instance, request, "primary", "hindsight_reflect");
     const pending = tool.invoke({ query: "why" }, { signal: controller.signal });
     const rejected = expect(pending).rejects.toThrow();
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1087,7 +1199,7 @@ describe("LibreChat native request bridge", () => {
     }
   );
 
-  it("binds eight native read tools for direct invocation through the real tool implementation", async () => {
+  it("binds eight native read tools for event-driven execution through the real tool implementation", async () => {
     const inspect = vi.fn();
     const registry = new Map<string, MemoryToolDefinition>();
     const agent: NativeMemoryAgent<DynamicStructuredTool> = {
@@ -1102,8 +1214,8 @@ describe("LibreChat native request bridge", () => {
     const factory = (definition: MemoryTool) => new DynamicStructuredTool(definition);
     instance.attachTools(request, [agent], factory, inspect, true);
     instance.attachTools(request, [agent], factory, inspect, true);
-    expect(agent.tools).toHaveLength(8);
-    expect(agent.toolMap?.size).toBe(8);
+    expect(agent.tools).toHaveLength(0);
+    expect(agent.toolMap?.size).toBe(0);
     expect(agent.toolDefinitions).toHaveLength(8);
     expect(registry.size).toBe(8);
     const calls = [
@@ -1116,8 +1228,20 @@ describe("LibreChat native request bridge", () => {
       ["hindsight_delivery_status", {}, "pending"],
       ["hindsight_diagnose", {}, "apiKeyConfigured"],
     ] as const;
+    const options = {
+      loadTools: async (_names: string[], _agentId?: string) => ({
+        loadedTools: [] as DynamicStructuredTool[],
+      }),
+    };
+    instance.wrapToolExecution(request, options);
+    const { loadedTools } = await options.loadTools(
+      calls.map(([name]) => name),
+      "primary"
+    );
+    const byName = new Map(loadedTools.map((tool) => [tool.name, tool]));
+    expect(byName.size).toBe(8);
     for (const [name, args, expected] of calls) {
-      const tool = agent.toolMap!.get(name)!;
+      const tool = byName.get(name)!;
       const output = await tool.invoke(args);
       expect(output).toContain(expected);
       expect(output).not.toContain("synthetic-adapter-test-token");
@@ -1143,7 +1267,7 @@ describe("LibreChat native request bridge", () => {
       inspect,
       true
     );
-    const tool = agent.tools.find((entry) => entry.name === "hindsight_recall")!;
+    const tool = await loadBoundTool(instance, request, "primary", "hindsight_recall");
     const before = requests.length;
     await expect(tool.invoke({ query: "forbidden" })).rejects.toThrow("policy_blocked");
     await expect(tool.invoke({ query: "allowed", bankId: "another-bank" })).rejects.toThrow();
@@ -1151,28 +1275,40 @@ describe("LibreChat native request bridge", () => {
   });
 
   it("removes private tool bindings when an agent is reused for another request", async () => {
+    const registry = new Map<string, MemoryToolDefinition>();
     const agent: NativeMemoryAgent<DynamicStructuredTool> = {
       id: "primary",
       tools: [],
       toolMap: new Map(),
-      toolRegistry: new Map(),
+      toolRegistry: registry,
     };
     const { instance, request, input } = await bridge(agent);
     await instance.prepare(input);
     const factory = (definition: MemoryTool) => new DynamicStructuredTool(definition);
     instance.attachTools(request, [agent], factory, () => {}, true);
-    const oldTool = agent.tools[0];
+    const oldTool = await loadBoundTool(instance, request, "primary", "hindsight_recall");
     await instance.prepare({ ...input, user: { id: "not-owner" } });
     await expect(oldTool.invoke({ query: "private" })).rejects.toThrow("memory_session_expired");
     instance.attachTools(request, [agent], factory, () => {}, true);
     expect(agent.tools).toHaveLength(0);
     expect(agent.toolMap?.size).toBe(0);
     expect(agent.toolDefinitions).toHaveLength(0);
+    expect(registry.size).toBe(0);
+    const staleOptions = {
+      loadTools: async (_names: string[], _agentId?: string) => ({
+        loadedTools: [] as DynamicStructuredTool[],
+      }),
+    };
+    instance.wrapToolExecution(request, staleOptions);
+    expect((await staleOptions.loadTools(["hindsight_recall"], "primary")).loadedTools).toEqual([]);
     const nextRequest = await nextTurn(instance, input.config, agent);
     await instance.prepare({ ...input, request: nextRequest });
     instance.attachTools(nextRequest, [agent], factory, () => {}, true);
-    expect(agent.tools).toHaveLength(8);
-    expect(agent.tools[0]).not.toBe(oldTool);
+    expect(agent.tools).toHaveLength(0);
+    expect(agent.toolDefinitions).toHaveLength(8);
+    expect(registry.size).toBe(8);
+    const nextTool = await loadBoundTool(instance, nextRequest, "primary", "hindsight_recall");
+    expect(nextTool).not.toBe(oldTool);
     expect(instance.requiresFreshRun(input.config, input.user)).toBe(true);
     expect(instance.requiresFreshRun(input.config, { id: "not-owner" })).toBe(false);
   });
@@ -1198,6 +1334,7 @@ describe("LibreChat native request bridge", () => {
       false
     );
     expect(agent.tools).toHaveLength(0);
+    expect(agent.toolDefinitions ?? []).toHaveLength(0);
     expect(context?.status).toBe("available");
   });
 
@@ -1356,6 +1493,7 @@ describe("turn admission: saved agents and per-chat consent", () => {
     const { context, agent } = await runTurn(instance, bridgeConfig());
     expect(context).toBeUndefined();
     expect(agent.tools).toHaveLength(0);
+    expect(agent.toolDefinitions ?? []).toHaveLength(0);
     expect(await pendingJobs()).toEqual([]);
     expect(requests).toEqual([]);
     expect(await turnRecords()).toEqual([
@@ -1396,7 +1534,8 @@ describe("turn admission: saved agents and per-chat consent", () => {
       savedAgent(["web_search", HINDSIGHT_TOOL])
     );
     expect(context?.status).toBe("available");
-    expect(agent.tools).toHaveLength(8);
+    expect(agent.tools).toHaveLength(0);
+    expect(agent.toolDefinitions).toHaveLength(8);
     expect(await pendingJobs()).toHaveLength(1);
     expect(await turnRecords()).toEqual([
       expect.objectContaining({ enabled: true, basis: "agent", capableAgentIds: ["saved"] }),
@@ -1417,6 +1556,7 @@ describe("turn admission: saved agents and per-chat consent", () => {
     );
     expect(context).toBeUndefined();
     expect(agent.tools).toHaveLength(0);
+    expect(agent.toolDefinitions ?? []).toHaveLength(0);
     expect(requests).toEqual([]);
     expect(await pendingJobs()).toEqual([]);
     expect(await turnRecords()).toEqual([
@@ -1524,6 +1664,7 @@ describe("turn admission: saved agents and per-chat consent", () => {
       false
     );
     expect(saved.tools).toHaveLength(0);
+    expect(saved.toolDefinitions ?? []).toHaveLength(0);
     await instance.finalize(input(request, config), userMessage, reply, finished);
     expect(requests).toEqual([]);
     expect(await pendingJobs()).toEqual([]);
@@ -1549,6 +1690,7 @@ describe("turn admission: saved agents and per-chat consent", () => {
       false
     );
     expect(primary.tools).toHaveLength(0);
+    expect(primary.toolDefinitions ?? []).toHaveLength(0);
     const parts: string[] = [];
     instance.appendAgentContext(request, primary, context, parts, new Set(), []);
     // Memory only: no tool guide naming tools the agent does not have.
@@ -1631,7 +1773,10 @@ describe("turn admission: saved agents and per-chat consent", () => {
     const context = await instance.prepare(input(request, config));
     const factory = (tool: MemoryTool) => new DynamicStructuredTool(tool);
     instance.attachTools(request, [primary, marked, plain], factory, () => {}, true);
-    expect([primary, marked, plain].map((agent) => agent.tools.length)).toEqual([8, 8, 0]);
+    expect([primary, marked, plain].map((agent) => agent.tools?.length ?? 0)).toEqual([0, 0, 0]);
+    expect([primary, marked, plain].map((agent) => agent.toolDefinitions?.length ?? 0)).toEqual([
+      8, 8, 0,
+    ]);
     const injected = () =>
       [primary, marked, plain].map((agent) => {
         const parts: string[] = [];
@@ -1646,7 +1791,10 @@ describe("turn admission: saved agents and per-chat consent", () => {
     ]);
 
     instance.attachTools(request, [primary, marked, plain], factory, () => {}, false);
-    expect([primary, marked, plain].map((agent) => agent.tools.length)).toEqual([0, 0, 0]);
+    expect([primary, marked, plain].map((agent) => agent.tools?.length ?? 0)).toEqual([0, 0, 0]);
+    expect([primary, marked, plain].map((agent) => agent.toolDefinitions?.length ?? 0)).toEqual([
+      0, 0, 0,
+    ]);
     // With the host's tools gate off the guide would name tools the agent does not have.
     expect(injected().map((parts) => parts.length)).toEqual([1, 1, 0]);
     expect((await instance.prepare(input(request, config)))?.status).toBe("available");
@@ -1657,9 +1805,25 @@ describe("turn admission: saved agents and per-chat consent", () => {
     const config = bridgeConfig();
     await enableConsent(instance);
     const agent: NativeMemoryAgent<DynamicStructuredTool> = { id: "primary", tools: [] };
-    const { request } = await runTurn(instance, config, { primary: agent });
-    expect(agent.tools).toHaveLength(8);
-    const oldTool = agent.tools[0];
+    const request = await admitTurn(instance, config, { primary: agent });
+    await instance.prepare(input(request, config));
+    instance.attachTools(
+      request,
+      [agent],
+      (tool) => new DynamicStructuredTool(tool),
+      () => {},
+      true
+    );
+    expect(agent.tools).toHaveLength(0);
+    expect(agent.toolDefinitions).toHaveLength(8);
+    const options = {
+      loadTools: async (_names: string[], _agentId?: string) => ({
+        loadedTools: [] as DynamicStructuredTool[],
+      }),
+    };
+    instance.wrapToolExecution(request, options);
+    const oldTool = (await options.loadTools(["hindsight_recall"], "primary")).loadedTools[0];
+    expect(oldTool?.name).toBe("hindsight_recall");
     const before = requests.length;
     const off = await admitTurn(instance, config, { primary: agent, acknowledged: false });
     await instance.prepare(input(off, config));
@@ -1672,6 +1836,7 @@ describe("turn admission: saved agents and per-chat consent", () => {
     );
     expect(agent.tools).toHaveLength(0);
     expect(agent.toolDefinitions).toHaveLength(0);
+    expect((await options.loadTools(["hindsight_recall"], "primary")).loadedTools).toEqual([]);
     await expect(oldTool.invoke({ query: "private" })).rejects.toThrow("memory_session_expired");
     expect(requests.length).toBe(before);
     expect(request).not.toBe(off);
