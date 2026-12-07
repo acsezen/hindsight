@@ -43,6 +43,26 @@ describe("independent configuration loader", () => {
     expect(factory).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves the host's recorded config identity without exposing the namespace to native validation", async () => {
+    const loadedDigests = new WeakMap<object, string>();
+    const factory = (opts: { loadLocal(path: string): unknown }) => async () => {
+      const loaded = nativeSchema.parse(opts.loadLocal("/fixture.yaml"));
+      expect(loaded).not.toHaveProperty("hindsight");
+      loadedDigests.set(loaded, "native-digest");
+      return loaded;
+    };
+
+    const loader = createHindsightConfigLoader(
+      factory,
+      options({ ...native, hindsight: own }),
+      dependencies
+    );
+    const loaded = await loader();
+    expect(loaded).not.toBeNull();
+    expect(loadedDigests.get(loaded!)).toBe("native-digest");
+    expect(loaded?.hindsight).toMatchObject(own);
+  });
+
   it("leaves missing/disabled integration sections inert without backend configuration", async () => {
     const factory = (opts: { loadLocal(path: string): unknown }) => async () =>
       nativeSchema.parse(opts.loadLocal("/fixture.yaml"));

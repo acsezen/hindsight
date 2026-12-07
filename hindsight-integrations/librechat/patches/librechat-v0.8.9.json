@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "librechatVersion": "v0.8.9",
+  "frameworkVersion": "4.2.7",
+  "files": [
+    {
+      "path": "api/server/controllers/agents/client.js",
+      "beforeSha256": "0b8e357673236f968d81ff296b1460b88baf9f0e823a9b3175ac027502640a95",
+      "afterSha256": "12e1ec7ed4834157a8562218784d7ace0a56414deabb820f484a3fa70d560c19",
+      "edits": [
+        {
+          "oldText": "const BaseClient = require('~/app/clients/BaseClient');\nconst { getMCPManager } = require('~/config');\nconst db = require('~/models');\n\nconst loadAgent = (params) =>\n  loadAgentFn(params, {\n",
+          "newText": "const BaseClient = require('~/app/clients/BaseClient');\nconst { getMCPManager } = require('~/config');\nconst db = require('~/models');\nconst hindsightMemory = require('~/server/services/HindsightMemory');\nconst { DynamicStructuredTool } = require('@librechat/agents/langchain/tools');\n\nconst loadAgent = (params) =>\n  loadAgentFn(params, {\n"
+        },
+        {
+          "oldText": "    if (state?.contextFingerprint == null) {\n      return undefined;\n    }\n    if (isMemoryAgentEnabled(this.options.req.config?.memory)) {\n      return undefined;\n    }\n    const storedManifest = Array.isArray(state.skillManifest) ? state.skillManifest : [];\n",
+          "newText": "    if (state?.contextFingerprint == null) {\n      return undefined;\n    }\n    if (\n      isMemoryAgentEnabled(this.options.req.config?.memory) ||\n      hindsightMemory.requiresFreshRun(\n        this.options.req.config?.config?.hindsight,\n        this.options.req.user,\n      )\n    ) {\n      return undefined;\n    }\n    const storedManifest = Array.isArray(state.skillManifest) ? state.skillManifest : [];\n"
+        },
+        {
+          "oldText": "    const earlySharedContextPromise = Promise.all([\n      this.getSharedMemoryContext(),\n      resolveConfigServers(this.options.req),\n    ]);\n    void earlySharedContextPromise.catch(() => {});\n    assertModelBoundContent({\n",
+          "newText": "    const earlySharedContextPromise = Promise.all([\n      this.getSharedMemoryContext(),\n      resolveConfigServers(this.options.req),\n      this.getHindsightMemoryContext(orderedMessages),\n    ]);\n    void earlySharedContextPromise.catch(() => {});\n    assertModelBoundContent({\n"
+        },
+        {
+          "oldText": "     * Memory context is handled separately and applied per-agent based on config.\n     */\n    const sharedRunContextParts = [];\n    const [augmentedPrompt, [memories, configServers], agentScopedContext] = await Promise.all([\n      this.contextHandlers?.createContext(),\n      earlySharedContextPromise,\n      agentScopedContextPromise,\n    ]);\n\n    this.retainedAnswers = await retainedAnswersPromise;\n    promptTokens = getAgentPromptTokenEstimate(\n      promptTokens + this.retainedAnswers.tokenCount,\n",
+          "newText": "     * Memory context is handled separately and applied per-agent based on config.\n     */\n    const sharedRunContextParts = [];\n    const [augmentedPrompt, [memories, configServers, hindsightContext], agentScopedContext] =\n      await Promise.all([\n        this.contextHandlers?.createContext(),\n        earlySharedContextPromise,\n        agentScopedContextPromise,\n      ]);\n\n    hindsightMemory.attachTools(\n      this.options.req,\n      allAgents.map(({ agent }) => agent),\n      (definition) => new DynamicStructuredTool(definition),\n      (text) =>\n        assertModelBoundContent({\n          onTraversalFailure: reportLocatorTraversalFailure,\n          filters: this.options.req.config?.filters,\n          legacyPii: this.options.req.config?.messageFilter?.pii,\n          memories: [text],\n        }),\n      this.options.req.config?.endpoints?.agents?.capabilities?.includes(AgentCapabilities.tools),\n    );\n    this.retainedAnswers = await retainedAnswersPromise;\n    promptTokens = getAgentPromptTokenEstimate(\n      promptTokens + this.retainedAnswers.tokenCount,\n"
+        },
+        {
+          "oldText": "     */\n    const ephemeralAgent = this.options.req.body.ephemeralAgent;\n    const mcpManager = getMCPManager();\n\n    const prepareRuntimeAgent = async (\n      { agent, agentId },\n",
+          "newText": "     */\n    const ephemeralAgent = this.options.req.body.ephemeralAgent;\n    const mcpManager = getMCPManager();\n    const appendHindsightContext = (agent, runParts, memoryParts) =>\n      hindsightMemory.appendAgentContext(\n        this.options.req,\n        agent,\n        hindsightContext,\n        runParts,\n        modelBoundMemoryContexts,\n        memoryParts,\n      );\n\n    const prepareRuntimeAgent = async (\n      { agent, agentId },\n"
+        },
+        {
+          "oldText": "          agentRunContextParts.push(agentMemoryContext);\n        }\n      }\n      if (scopedContext) {\n        modelBoundFileContexts.add(scopedContext);\n        agentRunContextParts.push(scopedContext);\n",
+          "newText": "          agentRunContextParts.push(agentMemoryContext);\n        }\n      }\n      appendHindsightContext(agent, agentRunContextParts, agentMemoryContexts);\n      if (scopedContext) {\n        modelBoundFileContexts.add(scopedContext);\n        agentRunContextParts.push(scopedContext);\n"
+        },
+        {
+          "oldText": "    return { withKeys, withoutKeys };\n  }\n\n  /** Reuses the exact memory authorization/load promise for planning and prompt construction. */\n  getSharedMemoryContext() {\n    this.memoryContextPromise ??= this.useMemory();\n",
+          "newText": "    return { withKeys, withoutKeys };\n  }\n\n  getHindsightMemoryContext(messages = this.currentMessages) {\n    return hindsightMemory.prepare({\n      request: this.options.req,\n      config: this.options.req.config?.config?.hindsight,\n      user: this.options.req.user,\n      query: this.options.req.body?.text,\n      messages,\n      leafId: this.parentMessageId,\n      temporary: hindsightMemory.temporary(this.options.req),\n      compaction: this.isCompactionTurn?.() === true,\n      signal: this.abortController?.signal,\n    });\n  }\n\n  /** Reuses the exact memory authorization/load promise for planning and prompt construction. */\n  getSharedMemoryContext() {\n    this.memoryContextPromise ??= this.useMemory();\n"
+        },
+        {
+          "oldText": "   * @returns {Promise<Array<{scope: string, withKeys?: string, withoutKeys?: string}>>}\n   */\n  async getEventActorMemorySnapshots(agents) {\n    const primary = await this.getSharedMemoryContext();\n    if (!primary) {\n      return [];\n    }\n    const userId = this.options.req.user.id + '';\n    const primaryScope = getMemoryAgentId(this.options.agent);\n",
+          "newText": "   * @returns {Promise<Array<{scope: string, withKeys?: string, withoutKeys?: string}>>}\n   */\n  async getEventActorMemorySnapshots(agents) {\n    const [primary, hindsight] = await Promise.all([\n      this.getSharedMemoryContext(),\n      this.getHindsightMemoryContext(),\n    ]);\n    if (!primary) {\n      return hindsightMemory.snapshots(hindsight, []);\n    }\n    const userId = this.options.req.user.id + '';\n    const primaryScope = getMemoryAgentId(this.options.agent);\n"
+        },
+        {
+          "oldText": "        scopes.set(scope, snapshot);\n      }),\n    );\n    return [...scopes]\n      .map(([scope, snapshot]) => ({\n        scope: scope || 'shared',\n        ...(snapshot.withKeys ? { withKeys: snapshot.withKeys } : {}),\n        ...(snapshot.withoutKeys ? { withoutKeys: snapshot.withoutKeys } : {}),\n      }))\n      .sort((left, right) => left.scope.localeCompare(right.scope));\n  }\n\n  /**\n",
+          "newText": "        scopes.set(scope, snapshot);\n      }),\n    );\n    return hindsightMemory.snapshots(\n      hindsight,\n      [...scopes]\n        .map(([scope, snapshot]) => ({\n          scope: scope || 'shared',\n          ...(snapshot.withKeys ? { withKeys: snapshot.withKeys } : {}),\n          ...(snapshot.withoutKeys ? { withoutKeys: snapshot.withoutKeys } : {}),\n        }))\n        .sort((left, right) => left.scope.localeCompare(right.scope)),\n    );\n  }\n\n  /**\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/controllers/agents/request.js",
+      "beforeSha256": "40d5bde2aae0107a3d0ac8c89c0245190b2d727e5a626f25e59cdb48b045cf84",
+      "afterSha256": "b993147ccfb42dbd71600b5cf1655475c2d57d20ac920f5c876eb4b48dd2e164",
+      "edits": [
+        {
+          "oldText": "const { logger, tenantStorage, createChatExpirationDate } = require('@librechat/data-schemas');\nconst { v5: uuidv5 } = require('uuid');\nconst {\n  Constants,\n",
+          "newText": "const { logger, tenantStorage, createChatExpirationDate } = require('@librechat/data-schemas');\nconst hindsightMemory = require('~/server/services/HindsightMemory');\nconst { v5: uuidv5 } = require('uuid');\nconst {\n  Constants,\n"
+        },
+        {
+          "oldText": "    });\n    job.emitter.on('allSubscribersLeft', disconnectSnapshots.onDisconnect);\n\n    /** @type {{ client: TAgentClient; userMCPAuthMap?: Record<string, Record<string, string>> }} */\n    const result = await initializeClient({\n      req,\n",
+          "newText": "    });\n    job.emitter.on('allSubscribersLeft', disconnectSnapshots.onDisconnect);\n\n    const hindsightAdmission = hindsightMemory.beginAdmission({\n      request: req,\n      config: req.config?.config?.hindsight,\n      user: req.user,\n      conversationId,\n      newConversation: isNewConvo,\n      generation: jobCreatedAt,\n      interactive: !isScheduledFire && req._isAgentTrigger !== true,\n      temporary: hindsightMemory.temporary(req),\n      acknowledged: req.body?.hindsightMemory,\n    });\n    /** @type {{ client: TAgentClient; userMCPAuthMap?: Record<string, Record<string, string>> }} */\n    const result = await initializeClient({\n      req,\n"
+        },
+        {
+          "oldText": "    });\n    startupTelemetry?.mark('client_initialized');\n    client = result.client;\n    const normalizedMCPRequestBody = createMCPRuntimeRequestBody({\n      messageId: mcpRequestBody.messageId,\n      conversationId: mcpRequestBody.conversationId,\n",
+          "newText": "    });\n    startupTelemetry?.mark('client_initialized');\n    client = result.client;\n    await hindsightMemory.admit(hindsightAdmission, client);\n    const normalizedMCPRequestBody = createMCPRuntimeRequestBody({\n      messageId: mcpRequestBody.messageId,\n      conversationId: mcpRequestBody.conversationId,\n"
+        },
+        {
+          "oldText": "          'api/server/controllers/agents/request.js - recovered response message reference',\n        );\n        logAgentMemorySnapshot('after_terminal_save', terminalMemoryContext);\n        if (appliedEventActor != null) {\n          const recorded = await recordAgentEventActorReconciliation({\n            user: userId,\n",
+          "newText": "          'api/server/controllers/agents/request.js - recovered response message reference',\n        );\n        logAgentMemorySnapshot('after_terminal_save', terminalMemoryContext);\n        await hindsightMemory.finalize(\n          {\n            request: req,\n            config: req.config?.config?.hindsight,\n            user: req.user,\n            temporary: hindsightMemory.temporary(req),\n          },\n          userMessage,\n          savedResponseMessage,\n          { unfinished: responseIsUnfinished, compaction: client.isCompactionTurn?.() === true },\n        );\n        if (appliedEventActor != null) {\n          const recorded = await recordAgentEventActorReconciliation({\n            user: userId,\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/controllers/agents/resume.js",
+      "beforeSha256": "ef65160d24c4184519d2b92476b7ea2edf473c811bb8301de0dacda16a86841c",
+      "afterSha256": "cadf4cdc0c9788d27563d9eefb4beaa39e08f236b5abc97bd253e16f2c89f21d",
+      "edits": [
+        {
+          "oldText": "const { randomUUID } = require('crypto');\nconst { isDeepStrictEqual } = require('util');\nconst { logger } = require('@librechat/data-schemas');\nconst {\n  Constants,\n  ResourceType,\n",
+          "newText": "const { randomUUID } = require('crypto');\nconst { isDeepStrictEqual } = require('util');\nconst { logger } = require('@librechat/data-schemas');\nconst hindsightMemory = require('~/server/services/HindsightMemory');\nconst {\n  Constants,\n  ResourceType,\n"
+        },
+        {
+          "oldText": "    await recoverResumedResponseReference(\n      { userId, conversationId, client, savedResponseMessage },\n      'api/server/controllers/agents/resume.js - recovered resumed response reference',\n    );\n    if (appliedEventActor != null) {\n      const recorded = await recordAgentEventActorReconciliation({\n",
+          "newText": "    await recoverResumedResponseReference(\n      { userId, conversationId, client, savedResponseMessage },\n      'api/server/controllers/agents/resume.js - recovered resumed response reference',\n    );\n    await hindsightMemory.finalize(\n      {\n        request: req,\n        config: req.config?.config?.hindsight,\n        user: req.user,\n        temporary: isTemporary === true,\n      },\n      userMessage,\n      savedResponseMessage,\n      {\n        unfinished: responseMessage.unfinished,\n        compaction: client?.isCompactionTurn?.() === true,\n        userMetadata: true,\n      },\n    );\n    if (appliedEventActor != null) {\n      const recorded = await recordAgentEventActorReconciliation({\n"
+        },
+        {
+          "oldText": "        isResume: true,\n      });\n      client = result.client;\n\n      const reachableAgents = collectReachableAgents([\n        client.options?.agent,\n",
+          "newText": "        isResume: true,\n      });\n      client = result.client;\n      await hindsightMemory.restore(\n        {\n          request: req,\n          config: req.config?.config?.hindsight,\n          user: req.user,\n          conversationId: streamId,\n          generation: job.createdAt,\n          temporary: job.metadata.isTemporary === true,\n        },\n        client,\n      );\n\n      const reachableAgents = collectReachableAgents([\n        client.options?.agent,\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/controllers/agents/v1.js",
+      "beforeSha256": "2c7ab1fb606fafed72929395dfe50366433750985d00bed89041b6f708622a43",
+      "afterSha256": "db44cdcf95bd1ace7739674b86754110da38b37375fa6fbd48342ac7d985971d",
+      "edits": [
+        {
+          "oldText": "const { getFileStrategy } = require('~/server/utils/getFileStrategy');\nconst { filterFile } = require('~/server/services/Files/process');\nconst { getCachedTools } = require('~/server/services/Config');\nconst {\n  createMCPPermissionContext,\n  resolveConfigServers,\n",
+          "newText": "const { getFileStrategy } = require('~/server/utils/getFileStrategy');\nconst { filterFile } = require('~/server/services/Files/process');\nconst { getCachedTools } = require('~/server/services/Config');\nconst { HINDSIGHT_TOOL } = require('@vectorize-io/hindsight-librechat');\nconst {\n  createMCPPermissionContext,\n  resolveConfigServers,\n"
+        },
+        {
+          "oldText": "  [Tools.file_search]: true,\n  [Tools.web_search]: true,\n  [Tools.memory]: true,\n};\n\nconst MAX_SEARCH_LEN = 100;\n",
+          "newText": "  [Tools.file_search]: true,\n  [Tools.web_search]: true,\n  [Tools.memory]: true,\n  [HINDSIGHT_TOOL]: true,\n};\n\nconst MAX_SEARCH_LEN = 100;\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/index.js",
+      "beforeSha256": "5d11f22ff3e49a3ab73b29b155928bb261f20d3f3ee19d702ff199d505791336",
+      "afterSha256": "5593e5a2a75f0d412715cb25111a80169f8669e326844b63fce86c6567d20655",
+      "edits": [
+        {
+          "oldText": "  app.use('/api/channels', routes.channels);\n  app.use('/api/banner', routes.banner);\n  app.use('/api/memories', routes.memories);\n  app.use('/api/schedules', rejectScheduleWritesUntilReady, routes.schedules);\n  app.use('/api/permissions', routes.accessPermissions);\n\n",
+          "newText": "  app.use('/api/channels', routes.channels);\n  app.use('/api/banner', routes.banner);\n  app.use('/api/memories', routes.memories);\n  app.use('/api/hindsight', require('./routes/hindsight'));\n  app.use('/api/schedules', rejectScheduleWritesUntilReady, routes.schedules);\n  app.use('/api/permissions', routes.accessPermissions);\n\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/routes/hindsight.js",
+      "beforeSha256": null,
+      "afterSha256": "89c528bc0dd751faef3366b5df6fb2113a69c9fdca5ddfcd25338efce1ee321d",
+      "content": "const express = require('express');\nconst { consentHandlers } = require('@vectorize-io/hindsight-librechat');\nconst { requireJwtAuth, configMiddleware } = require('~/server/middleware');\nconst hindsightMemory = require('~/server/services/HindsightMemory');\n\nconst router = express.Router();\nconst handlers = consentHandlers(hindsightMemory);\n\nrouter.use(requireJwtAuth, configMiddleware);\nrouter.get('/availability', (req, res) => handlers.availability(req, res));\nrouter.get('/consent/:conversationId', (req, res) => handlers.read(req, res));\nrouter.put('/consent/:conversationId', (req, res) => handlers.update(req, res));\n\nmodule.exports = router;\n"
+    },
+    {
+      "path": "api/server/services/Config/loadCustomConfig.js",
+      "beforeSha256": "d94632e01c3a0a7d6c936ad162292b0333694f44d18c861d8c8d2e7b9bceeb28",
+      "afterSha256": "488cf7c58c9faeb6949d506e1c59b779e66680d5b24095f503ac07c007fac2e4",
+      "edits": [
+        {
+          "oldText": "const path = require('path');\nconst {\n  loadYaml,\n  recordLoadedConfig,\n  redactConfigSecretMaps,\n  createCustomConfigLoader,\n} = require('@librechat/api');\n\nconst projectRoot = path.resolve(__dirname, '..', '..', '..', '..');\nconst defaultConfigPath = path.resolve(projectRoot, 'librechat.yaml');\n\nmodule.exports = createCustomConfigLoader({\n  loadLocal: loadYaml,\n  defaultConfigPath,\n  redactConfig: redactConfigSecretMaps,\n  onLoad: recordLoadedConfig,\n});\n",
+          "newText": "const path = require('path');\nconst axios = require('axios');\nconst yaml = require('js-yaml');\nconst { createHindsightConfigLoader } = require('@vectorize-io/hindsight-librechat/loader');\nconst {\n  loadYaml,\n  recordLoadedConfig,\n  redactConfigSecretMaps,\n  createCustomConfigLoader,\n  serviceRequestBudget,\n} = require('@librechat/api');\n\nconst projectRoot = path.resolve(__dirname, '..', '..', '..', '..');\nconst defaultConfigPath = path.resolve(projectRoot, 'librechat.yaml');\n\nmodule.exports = createHindsightConfigLoader(\n  createCustomConfigLoader,\n  {\n    loadLocal: loadYaml,\n    defaultConfigPath,\n    redactConfig: redactConfigSecretMaps,\n    onLoad: recordLoadedConfig,\n  },\n  {\n    remote: { get: (configPath) => axios.get(configPath, serviceRequestBudget()) },\n    parseYaml: yaml.load,\n  },\n);\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/services/Endpoints/agents/initialize.js",
+      "beforeSha256": "72004b19dc3c826912844b300a821bc6503bd58a746ba10b4fd028206fdcc625",
+      "afterSha256": "31ce906fb966b0439f9cbf8fc4aea429825c992b3d424f97c469483bf629380a",
+      "edits": [
+        {
+          "oldText": "const { logger } = require('@librechat/data-schemas');\nconst { createContentAggregator, GraphNodeKeys } = require('@librechat/agents');\nconst {\n  resolveSender,\n",
+          "newText": "const { logger } = require('@librechat/data-schemas');\nconst hindsightMemory = require('~/server/services/HindsightMemory');\nconst { createContentAggregator, GraphNodeKeys } = require('@librechat/agents');\nconst {\n  resolveSender,\n"
+        },
+        {
+          "oldText": "      getRoleByName: db.getRoleByName,\n    },\n  );\n\n  /** Price emitted usage with the primary agent's resolved endpoint config so\n   *  custom-endpoint agents reflect configured rates (mirrors the AgentClient\n",
+          "newText": "      getRoleByName: db.getRoleByName,\n    },\n  );\n  hindsightMemory.bindAgent(req, primaryConfig, primaryAgent, isEphemeralAgentId(primaryAgent.id));\n\n  /** Price emitted usage with the primary agent's resolved endpoint config so\n   *  custom-endpoint agents reflect configured rates (mirrors the AgentClient\n"
+        },
+        {
+          "oldText": "      // stale entries are unreachable at runtime.\n      onAgentInitialized: (agentId, agent, config) => {\n        agentToolContexts.set(agentId, buildAgentToolContext({ agent, config }));\n      },\n      // Pass through the `@librechat/api` exports so that tests which\n      // `jest.mock('@librechat/api')` can override the initializer/validator.\n",
+          "newText": "      // stale entries are unreachable at runtime.\n      onAgentInitialized: (agentId, agent, config) => {\n        agentToolContexts.set(agentId, buildAgentToolContext({ agent, config }));\n        hindsightMemory.bindAgent(req, config, agent);\n      },\n      // Pass through the `@librechat/api` exports so that tests which\n      // `jest.mock('@librechat/api')` can override the initializer/validator.\n"
+        },
+        {
+          "oldText": "  );\n  await primeAttachments([primaryConfig, ...agentConfigs.values()], { signal });\n\n  const eventHandlers = getDefaultHandlers({\n    res,\n    contentParts,\n",
+          "newText": "  );\n  await primeAttachments([primaryConfig, ...agentConfigs.values()], { signal });\n\n  hindsightMemory.wrapToolExecution(req, toolExecuteOptions);\n  const eventHandlers = getDefaultHandlers({\n    res,\n    contentParts,\n"
+        }
+      ]
+    },
+    {
+      "path": "api/server/services/HindsightMemory.js",
+      "beforeSha256": null,
+      "afterSha256": "1cce8c7d347d25f1b86b8b7ec736ce857043957bf3ccfd72adc622950e6f3280",
+      "content": "const mongoose = require('mongoose');\nconst { logger, tenantStorage } = require('@librechat/data-schemas');\nconst { GenerationJobManager, registerShutdownTask } = require('@librechat/api');\nconst { LibreChatMemory, memoryLogEntry } = require('@vectorize-io/hindsight-librechat');\nconst db = require('~/models');\n\n/**\n * One line per event: the console format drops log metadata. Delivery events come from\n * the owner's background worker, so they keep the tenant and user but not the request\n * that happened to wake the worker.\n */\nfunction logHindsightEvent(event) {\n  const { level, message, delivery } = memoryLogEntry(event);\n  if (!delivery) {\n    logger[level](message);\n    return;\n  }\n  const { tenantId, userId } = tenantStorage.getStore() ?? {};\n  tenantStorage.run({ tenantId, userId }, () => logger[level](message));\n}\n\nconst hindsightMemory = new LibreChatMemory((name) => process.env[name], logHindsightEvent, {\n  database: () => mongoose.connection.db,\n  conversations: { get: (user, conversationId) => db.getConvo(user, conversationId) },\n  generations: GenerationJobManager,\n});\n\nregisterShutdownTask('Hindsight memory', () => hindsightMemory.close());\n\nmodule.exports = hindsightMemory;\n"
+    }
+  ]
+}
