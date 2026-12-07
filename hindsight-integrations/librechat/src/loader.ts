@@ -71,6 +71,8 @@ export function createHindsightConfigLoader<T extends object>(
     calls.run({}, async () => {
       const config = await load(printConfig, loadOptions);
       const hindsight = calls.getStore()?.hindsight;
-      return config && hindsight ? { ...config, hindsight } : config;
+      // LibreChat associates the loaded config's digest with this exact object.
+      // Attach only after native validation, reporting, and identity recording.
+      return config && hindsight ? Object.assign(config, { hindsight }) : config;
     });
 }

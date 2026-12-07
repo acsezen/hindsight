@@ -11,7 +11,7 @@ import type { ApplyResult, PreflightResult } from "./installer.js";
  */
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_MANIFEST = join(packageRoot, "patches", "librechat-v0.8.8.json");
+const DEFAULT_MANIFEST = join(packageRoot, "patches", "librechat-v0.8.9.json");
 
 const HELP = `hindsight-librechat installer (local, build-time)
 

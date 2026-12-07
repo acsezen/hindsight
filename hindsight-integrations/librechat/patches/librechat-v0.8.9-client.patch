@@ -1,0 +1,820 @@
+diff --git a/client/src/components/Chat/Input/Composer/Bar.tsx b/client/src/components/Chat/Input/Composer/Bar.tsx
+index 9236c3cc2..c6e56f06d 100644
+--- a/client/src/components/Chat/Input/Composer/Bar.tsx
++++ b/client/src/components/Chat/Input/Composer/Bar.tsx
+@@ -255,6 +255,7 @@ function Bar({
+     agentId,
+     enabled: showTools || agentId != null,
+     toolsEnabled: showTools,
++    hindsightEnabled: index === 0 && showTools,
+     catalogEnabled: catalogWanted,
+     catalogOpenRevision,
+     favoriteKeys: favorites.keys,
+diff --git a/client/src/components/SidePanel/Agents/Tools/hooks.ts b/client/src/components/SidePanel/Agents/Tools/hooks.ts
+index 07dd80b14..42fa60329 100644
+--- a/client/src/components/SidePanel/Agents/Tools/hooks.ts
++++ b/client/src/components/SidePanel/Agents/Tools/hooks.ts
+@@ -15,7 +15,11 @@ import {
+ import type { TSkillSummary } from 'librechat-data-provider';
+ import type { AgentForm, ExtendedFile } from '~/common';
+ import type { AgentItem } from './items/types';
+-import { useVerifyAgentToolAuth, useGetAgentFiles } from '~/data-provider';
++import {
++  useGetAgentFiles,
++  useVerifyAgentToolAuth,
++  useHindsightAvailabilityQuery,
++} from '~/data-provider';
+ import { useLocalize, useHasAccess, useHasMemoryAccess } from '~/hooks';
+ import { useFileMapContext, useAgentPanelContext } from '~/Providers';
+ import { deriveSelectedItems } from './items/selectors';
+@@ -176,6 +180,7 @@ export function useAgentItems({
+     permission: Permissions.USE,
+   });
+   const showMemory = useShowMemory();
++  const showHindsight = useHindsightAvailabilityQuery().data?.available === true;
+   const webSearchUserProvided = useWebSearchUserProvided();
+   const builtinAuthMap = useBuiltinAuthMap();
+ 
+@@ -213,6 +218,7 @@ export function useAgentItems({
+           fileSearch: hasFileSearchAccess,
+         },
+         showMemory,
++        showHindsight,
+         webSearchUserProvided,
+         builtinAuthMap,
+       }),
+@@ -228,6 +234,7 @@ export function useAgentItems({
+       hasFileSearchAccess,
+       skillsPermission,
+       showMemory,
++      showHindsight,
+       webSearchUserProvided,
+       builtinAuthMap,
+     ],
+diff --git a/client/src/components/SidePanel/Agents/Tools/items/catalog.ts b/client/src/components/SidePanel/Agents/Tools/items/catalog.ts
+index a4f95b90a..19e0b374a 100644
+--- a/client/src/components/SidePanel/Agents/Tools/items/catalog.ts
++++ b/client/src/components/SidePanel/Agents/Tools/items/catalog.ts
+@@ -56,6 +56,11 @@ export interface BuildCatalogInputs {
+    * `agentsConfig.capabilities` here.
+    */
+   showMemory?: boolean;
++  /**
++   * Whether this user may add Hindsight memory to agents: the deployment's
++   * Hindsight owner with Hindsight enabled (`GET /api/hindsight/availability`).
++   */
++  showHindsight?: boolean;
+   /**
+    * Whether `web_search` uses USER_PROVIDED auth (a user-managed key). Drives the
+    * cog-vs-info affordance on the web_search card/row: configurable only when a
+@@ -190,6 +195,17 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
+     });
+   }
+ 
++  /** Like a plugin, the entry follows the generic `tools` capability; the server applies the same gate. */
++  if (inputs.showHindsight && enabled.has(AgentCapabilities.tools)) {
++    items.push({
++      kind: 'builtin',
++      id: 'hindsight',
++      iconKey: 'hindsight',
++      name: 'com_ui_hindsight',
++      description: 'com_agents_hindsight_info',
++    });
++  }
++
+   if (inputs.permissions.mcp) {
+     for (const [name, server] of inputs.mcpServersMap) {
+       /** Consume-only servers are provided to chat by the deployment and can't
+diff --git a/client/src/components/SidePanel/Agents/Tools/items/icons.ts b/client/src/components/SidePanel/Agents/Tools/items/icons.ts
+index 3ddd5461c..f213390ab 100644
+--- a/client/src/components/SidePanel/Agents/Tools/items/icons.ts
++++ b/client/src/components/SidePanel/Agents/Tools/items/icons.ts
+@@ -3,6 +3,7 @@ import {
+   MessageCircleQuestion,
+   Globe,
+   Brain,
++  History,
+   Sparkles,
+   FileText,
+   FileSearch,
+@@ -60,6 +61,10 @@ const BUILTIN_ICONS: Record<string, ItemIcon> = {
+     Icon: MessageCircleQuestion,
+     colorClass: 'bg-series-3/15 text-series-3',
+   },
++  hindsight: {
++    Icon: History,
++    colorClass: 'bg-violet-500/15 text-violet-600 dark:text-violet-300',
++  },
+ };
+ 
+ const KIND_FALLBACK_ICONS: Record<AgentItem['kind'], ItemIcon> = {
+diff --git a/client/src/components/SidePanel/Agents/Tools/items/mutations.ts b/client/src/components/SidePanel/Agents/Tools/items/mutations.ts
+index f7debe7dc..d698744a9 100644
+--- a/client/src/components/SidePanel/Agents/Tools/items/mutations.ts
++++ b/client/src/components/SidePanel/Agents/Tools/items/mutations.ts
+@@ -22,9 +22,9 @@ function builtinTogglePatch(id: string, selected: boolean): TogglePatch {
+   if (id === 'handoffs') {
+     return selected ? { type: 'handoffs-remove' } : { type: 'configure' };
+   }
+-  if (id === 'ask_user_question') {
+-    // Native tool presented as a builtin — it has no capability field; the
+-    // toggle edits agent.tools exactly like a plugin.
++  if (id === 'ask_user_question' || id === 'hindsight') {
++    // Native tools presented as builtins — no capability field; the toggle
++    // edits agent.tools exactly like a plugin.
+     return selected ? { type: 'tool-remove', id } : { type: 'tool-add', id };
+   }
+   // Every other BuiltinId string equals its AgentCapabilities enum value, so
+diff --git a/client/src/components/SidePanel/Agents/Tools/items/selectors.ts b/client/src/components/SidePanel/Agents/Tools/items/selectors.ts
+index 2735f490c..ef5bfbecb 100644
+--- a/client/src/components/SidePanel/Agents/Tools/items/selectors.ts
++++ b/client/src/components/SidePanel/Agents/Tools/items/selectors.ts
+@@ -58,8 +58,9 @@ function isBuiltinSelected(item: AgentItem, form: FormSelection): boolean {
+     case 'handoffs':
+       return form.edges?.some(isHandoffEdge) === true;
+     case 'ask_user_question':
+-      // Native tool presented as a builtin — selection lives in agent.tools.
+-      return form.tools.includes('ask_user_question');
++    case 'hindsight':
++      // Native tools presented as builtins — selection lives in agent.tools.
++      return form.tools.includes(item.id);
+     default:
+       return false;
+   }
+diff --git a/client/src/components/SidePanel/Agents/Tools/items/types.ts b/client/src/components/SidePanel/Agents/Tools/items/types.ts
+index 43e0f1872..984c12af5 100644
+--- a/client/src/components/SidePanel/Agents/Tools/items/types.ts
++++ b/client/src/components/SidePanel/Agents/Tools/items/types.ts
+@@ -23,7 +23,9 @@ export type BuiltinId =
+    */
+   | 'ask_user_question'
+   | `${AgentCapabilities.subagents}`
+-  | 'handoffs';
++  | 'handoffs'
++  /** Native Hindsight tool, saved on the agent's tool list. */
++  | 'hindsight';
+ 
+ export type AgentItemStatus = 'needs_setup';
+ 
+diff --git a/client/src/data-provider/Hindsight.ts b/client/src/data-provider/Hindsight.ts
+new file mode 100644
+index 000000000..2c7e39961
+--- /dev/null
++++ b/client/src/data-provider/Hindsight.ts
+@@ -0,0 +1,87 @@
++import { Constants, MutationKeys, QueryKeys, dataService } from 'librechat-data-provider';
++import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
++import type {
++  THindsightConsent,
++  THindsightAvailability,
++  THindsightConsentUpdate,
++} from 'librechat-data-provider';
++import type { QueryClient } from '@tanstack/react-query';
++import type { useStore } from 'jotai';
++import { hindsightAcknowledgedAtom } from '~/store/hindsight';
++
++const consentKey = (conversationId: string) => [QueryKeys.hindsightConsent, conversationId];
++const consentMutationKey = (conversationId: string) => [
++  MutationKeys.updateHindsightConsent,
++  conversationId,
++];
++
++export function useHindsightAvailabilityQuery(enabled = true) {
++  return useQuery<THindsightAvailability>(
++    [QueryKeys.hindsightAvailability],
++    () => dataService.getHindsightAvailability(),
++    { enabled, staleTime: Infinity, refetchOnWindowFocus: false },
++  );
++}
++
++export function useHindsightConsentQuery(conversationId: string, enabled: boolean) {
++  return useQuery<THindsightConsent>(
++    consentKey(conversationId),
++    () => dataService.getHindsightConsent(conversationId),
++    { enabled: enabled && conversationId.length > 0, refetchOnWindowFocus: false },
++  );
++}
++
++/**
++ * The displayed state changes only from a server answer. Success cancels any
++ * read already in flight (an older answer must not overwrite the confirmed
++ * one) before writing it; failure refetches server truth. Both callbacks are
++ * awaited by the mutation, so it stays pending until reconciliation is done.
++ */
++export function useUpdateHindsightConsentMutation(conversationId: string) {
++  const queryClient = useQueryClient();
++  const queryKey = consentKey(conversationId);
++  return useMutation<THindsightConsentUpdate, unknown, boolean>(
++    consentMutationKey(conversationId),
++    (enabled) => dataService.updateHindsightConsent(conversationId, enabled),
++    {
++      onSuccess: async (data) => {
++        await queryClient.cancelQueries({ queryKey });
++        queryClient.setQueryData<THindsightConsent>(queryKey, {
++          available: true,
++          enabled: data.enabled,
++        });
++      },
++      onError: () => queryClient.invalidateQueries({ queryKey }),
++    },
++  );
++}
++
++/** True while any control's change for this chat is unconfirmed or reconciling. */
++export function useHindsightConsentChanging(conversationId: string): boolean {
++  return useIsMutating({ mutationKey: consentMutationKey(conversationId) }) > 0;
++}
++
++/**
++ * The send-time check: a rendered control showed On for this chat, no change
++ * from any control is still in flight, and, for an existing chat, the cached
++ * state is a successful, current server answer. A failed or invalidated read
++ * never counts, even when an older On is still cached. Read synchronously
++ * from the stores, so a send cannot slip in before the badge re-renders.
++ */
++export function isHindsightAcknowledged(
++  jotai: ReturnType<typeof useStore>,
++  queryClient: QueryClient,
++  conversationId: string,
++): boolean {
++  if (jotai.get(hindsightAcknowledgedAtom) !== conversationId) {
++    return false;
++  }
++  if (queryClient.isMutating({ mutationKey: consentMutationKey(conversationId) }) > 0) {
++    return false;
++  }
++  if (conversationId === Constants.NEW_CONVO) {
++    return true;
++  }
++  const state = queryClient.getQueryState(consentKey(conversationId));
++  return state?.status === 'success' && !state.isInvalidated;
++}
+diff --git a/client/src/data-provider/index.ts b/client/src/data-provider/index.ts
+index f1504d8ff..9e46b9735 100644
+--- a/client/src/data-provider/index.ts
++++ b/client/src/data-provider/index.ts
+@@ -21,6 +21,7 @@ export * from './Traces';
+ export * from './connection';
+ export * from './Favorites';
+ export * from './CodeEnvironments';
++export * from './Hindsight';
+ export * from './mutations';
+ export * from './prompts';
+ export * from './queries';
+diff --git a/client/src/hooks/Chat/services.ts b/client/src/hooks/Chat/services.ts
+index 46d26b822..8304d43f9 100644
+--- a/client/src/hooks/Chat/services.ts
++++ b/client/src/hooks/Chat/services.ts
+@@ -13,6 +13,7 @@ import {
+   bindComposerLaunch,
+   getRouteChatProjectId,
+ } from '~/utils';
++import { isHindsightAcknowledged } from '~/data-provider/Hindsight';
+ import useGetConversation from '~/hooks/Conversations/useGetConversation';
+ import useDiscardPastedFiles from '~/hooks/Files/useDiscardPastedFiles';
+ import useCodeApprovalMode from '~/hooks/Agents/useCodeApprovalMode';
+@@ -86,6 +87,8 @@ export default function useTurnServices({
+         (addedConversation == null || isTargetReady(queryClient, addedConversation))
+       );
+     },
++    readHindsightMemory: (conversationId) =>
++      index === 0 && !isTemporary && isHindsightAcknowledged(store, queryClient, conversationId),
+     readCodeInputs: () => ({
+       workspace: codeReaders.current.workspace(),
+       approval: codeReaders.current.approval(),
+diff --git a/client/src/hooks/Hindsight/useHindsightConsent.ts b/client/src/hooks/Hindsight/useHindsightConsent.ts
+new file mode 100644
+index 000000000..7018a552a
+--- /dev/null
++++ b/client/src/hooks/Hindsight/useHindsightConsent.ts
+@@ -0,0 +1,88 @@
++import { useCallback } from 'react';
++import { useAtom, useAtomValue } from 'jotai';
++import { anySubmittingAtom } from '@librechat/chat/react';
++import { useRecoilValue } from 'recoil';
++import { useToastContext } from '@librechat/client';
++import { Constants } from 'librechat-data-provider';
++import {
++  useHindsightConsentQuery,
++  useHindsightConsentChanging,
++  useHindsightAvailabilityQuery,
++  useUpdateHindsightConsentMutation,
++} from '~/data-provider';
++import { hindsightDraftAtom } from '~/store/hindsight';
++import { useLocalize } from '~/hooks';
++import store from '~/store';
++
++interface HindsightSurface {
++  conversationId: string;
++  /** Only the primary model composer can acknowledge consent. */
++  enabled: boolean;
++}
++
++/**
++ * Per-chat Hindsight state for the composer. Existing chats show only the
++ * server-confirmed value; a new chat holds its own in-memory draft until its
++ * first message. The server makes the final decision either way.
++ */
++export default function useHindsightConsent({ conversationId, enabled: surfaceEnabled }: HindsightSurface) {
++  const localize = useLocalize();
++  const { showToast } = useToastContext();
++  const isTemporary = useRecoilValue(store.isTemporary);
++  const isSubmitting = useAtomValue(anySubmittingAtom);
++  const key = conversationId;
++  const isNew = key === Constants.NEW_CONVO;
++  const availability = useHindsightAvailabilityQuery(surfaceEnabled && !isTemporary);
++  const available = availability.data?.available === true;
++  const supported = available && surfaceEnabled && !isTemporary;
++  const consent = useHindsightConsentQuery(key, supported && !isNew);
++  const mutation = useUpdateHindsightConsentMutation(key);
++  /** Shared by every control: a change started from the Tools menu also holds the badge. */
++  const changing = useHindsightConsentChanging(key);
++  const [draft, setDraft] = useAtom(hindsightDraftAtom);
++
++  const shown = supported && (isNew || consent.data?.available === true);
++  const enabled = isNew ? draft : consent.data?.enabled === true;
++  /** A failed read leaves only an older cached answer: never treat it as confirmed. */
++  const unconfirmed = !isNew && consent.isError;
++  const pending = !isNew && (changing || consent.data == null || unconfirmed);
++
++  const setEnabled = useCallback(
++    (value: boolean) => {
++      /** The server refuses changes during a run; the controls do not offer one. */
++      if (isSubmitting) {
++        return;
++      }
++      /** After a failed read, a click asks the server again instead of changing anything. */
++      if (unconfirmed && !changing) {
++        void consent.refetch();
++        return;
++      }
++      if (pending) {
++        return;
++      }
++      if (isNew) {
++        setDraft(value);
++        return;
++      }
++      mutation.mutate(value, {
++        onError: () =>
++          showToast({ message: localize('com_ui_hindsight_update_error'), status: 'error' }),
++      });
++    },
++    [
++      isNew,
++      consent,
++      pending,
++      changing,
++      mutation,
++      setDraft,
++      localize,
++      showToast,
++      unconfirmed,
++      isSubmitting,
++    ],
++  );
++
++  return { key, shown, enabled, pending, unconfirmed, isSubmitting, setEnabled };
++}
+diff --git a/client/src/hooks/Input/__tests__/usePaletteEntries.spec.tsx b/client/src/hooks/Input/__tests__/usePaletteEntries.spec.tsx
+index 7c5a8a49b..a64483c97 100644
+--- a/client/src/hooks/Input/__tests__/usePaletteEntries.spec.tsx
++++ b/client/src/hooks/Input/__tests__/usePaletteEntries.spec.tsx
+@@ -22,6 +22,19 @@ let mockSkillsActive: boolean;
+ let mockUser: { personalization?: { memories?: boolean } } | undefined;
+ let mockSkillsQuery: Record<string, unknown>;
+ let mockSkillsQueryEnabled: boolean | undefined;
++let mockHindsightOn: boolean;
++let mockSetHindsight: jest.Mock;
++
++jest.mock('~/hooks/Hindsight/useHindsightConsent', () => ({
++  __esModule: true,
++  default: ({ enabled }: { enabled: boolean }) => ({
++    shown: enabled,
++    enabled: mockHindsightOn,
++    pending: false,
++    unconfirmed: false,
++    setEnabled: mockSetHindsight,
++  }),
++}));
+ 
+ jest.mock('~/hooks', () => ({
+   useHasAccess: ({ permissionType }: { permissionType: string }) =>
+@@ -151,6 +164,8 @@ describe('usePaletteEntries', () => {
+     mockSkills = [];
+     mockAgentsMap = {};
+     mockSkillsActive = true;
++    mockHindsightOn = false;
++    mockSetHindsight = jest.fn();
+     mockSkillsQuery = {
+       get data() {
+         return { pages: [{ skills: mockSkills }] };
+@@ -206,6 +221,21 @@ describe('usePaletteEntries', () => {
+     ]);
+   });
+ 
++  it('offers opt-in on the primary model composer without activating it by default', () => {
++    expect(keysOf(entries().result)).not.toContain('builtin:hindsight');
++    const model = renderHook(
++      () => usePaletteEntries({ conversationId: 'convo-1', hindsightEnabled: true }),
++      { wrapper: stagedWrapper() },
++    );
++    const row = model.result.current.find((item) => item.key === 'builtin:hindsight');
++    expect(row).toEqual(expect.objectContaining({ active: false, pinned: false }));
++    act(() => row?.onSelect());
++    expect(mockSetHindsight).toHaveBeenCalledWith(true);
++    expect(model.result.current.find((item) => item.key === 'builtin:hindsight')?.active).toBe(
++      false,
++    );
++  });
++
+   it('exposes an inactive built-in tool that is pinned to the prompt bar', () => {
+     const codeInterpreter = toggle(false, true);
+     mockContext = { ...fullContext(), codeInterpreter };
+diff --git a/client/src/hooks/Input/usePaletteEntries.tsx b/client/src/hooks/Input/usePaletteEntries.tsx
+index bdd6a23b5..db9d3f5c4 100644
+--- a/client/src/hooks/Input/usePaletteEntries.tsx
++++ b/client/src/hooks/Input/usePaletteEntries.tsx
+@@ -1,11 +1,12 @@
+ import React, { useMemo, useEffect, useRef, useCallback } from 'react';
+-import { useAtom } from 'jotai';
++import { useAtom, useSetAtom } from 'jotai';
+ import { useSetRecoilState } from 'recoil';
+-import { MCPIcon } from '@librechat/client';
++import { MCPIcon, PinIcon } from '@librechat/client';
+ import { pendingManualSkillsByConvoId } from '@librechat/chat/react';
+ import {
+   Brain,
+   Globe,
++  History,
+   Layers,
+   Settings,
+   X,
+@@ -40,6 +41,8 @@ import { filterSkillsForPopover } from '~/components/Chat/Input/SkillsCommand';
+ import { useAgentsMapContext, useBadgeRowContext } from '~/Providers';
+ import { useSkillsInfiniteQuery } from '~/data-provider';
+ import { ephemeralAgentByConvoId } from '~/store';
++import useHindsightConsent from '~/hooks/Hindsight/useHindsightConsent';
++import { hindsightAcknowledgedAtom, hindsightPinnedAtom } from '~/store/hindsight';
+ import { favoriteKey } from './useToolFavorites';
+ import useLocalize from '~/hooks/useLocalize';
+ 
+@@ -149,6 +152,7 @@ export default function usePaletteEntries({
+   agentId,
+   enabled = true,
+   toolsEnabled = enabled,
++  hindsightEnabled = false,
+   catalogEnabled = true,
+   catalogOpenRevision = 0,
+   favoriteKeys,
+@@ -160,6 +164,8 @@ export default function usePaletteEntries({
+   enabled?: boolean;
+   /** Whether ephemeral built-ins and MCP servers belong to this endpoint. */
+   toolsEnabled?: boolean;
++  /** Whether this is the primary model composer. */
++  hindsightEnabled?: boolean;
+   /** Whether to walk the full skills catalog. The bar keeps this off until the
+    *  palette has actually been opened: following every cursor on mount pulled
+    *  a deployment's whole catalog into every composer that was merely visited. */
+@@ -172,6 +178,18 @@ export default function usePaletteEntries({
+ }): PaletteEntry[] {
+   const localize = useLocalize();
+   const context = useBadgeRowContext();
++  const [hindsightPinned, setHindsightPinned] = useAtom(hindsightPinnedAtom);
++  const setHindsightAcknowledged = useSetAtom(hindsightAcknowledgedAtom);
++  const hindsight = useHindsightConsent({ conversationId, enabled: hindsightEnabled });
++  const hindsightAcknowledged =
++    context != null && hindsight.shown && hindsight.enabled && !hindsight.pending;
++  useEffect(() => {
++    if (!hindsightEnabled) {
++      return;
++    }
++    setHindsightAcknowledged(hindsightAcknowledged ? conversationId : null);
++    return () => setHindsightAcknowledged(null);
++  }, [hindsightEnabled, hindsightAcknowledged, conversationId, setHindsightAcknowledged]);
+   const agentsMap = useAgentsMapContext();
+   const { isActive } = useSkillActiveState();
+   const setEphemeralAgent = useSetRecoilState(ephemeralAgentByConvoId(conversationId));
+@@ -384,6 +402,32 @@ export default function usePaletteEntries({
+       );
+     }
+ 
++    if (hindsight.shown) {
++      const active = hindsight.enabled && !hindsight.unconfirmed;
++      entries.push({
++        key: 'builtin:hindsight',
++        itemType: 'builtin',
++        itemId: 'hindsight',
++        label: localize('com_ui_hindsight'),
++        icon: <History className="icon-md" aria-hidden="true" />,
++        section: 'tool',
++        favoritable: false,
++        active,
++        pinned: hindsightPinned,
++        onSelect: () => hindsight.setEnabled(!active),
++        onUnpin: () => setHindsightPinned(false),
++        modes: [
++          {
++            id: 'pin',
++            label: localize(hindsightPinned ? 'com_ui_unpin' : 'com_ui_pin'),
++            active: hindsightPinned,
++            icon: <PinIcon unpin={hindsightPinned} />,
++            onSelect: () => setHindsightPinned((pinned) => !pinned),
++          },
++        ],
++      });
++    }
++
+     if (toolsEnabled && artifactsEnabled) {
+       const stored = artifacts.toggleState;
+       const mode = stored == null || stored === false ? '' : String(stored);
+@@ -608,6 +652,9 @@ export default function usePaletteEntries({
+     context,
+     enabled,
+     toolsEnabled,
++    hindsight,
++    hindsightPinned,
++    setHindsightPinned,
+     localize,
+     canUseMcp,
+     canRunCode,
+diff --git a/client/src/hooks/useNewConvo.ts b/client/src/hooks/useNewConvo.ts
+index 4ee888415..7e834761e 100644
+--- a/client/src/hooks/useNewConvo.ts
++++ b/client/src/hooks/useNewConvo.ts
+@@ -29,6 +29,7 @@ import type {
+   Agent,
+ } from 'librechat-data-provider';
+ import type { NewConversationOptions } from './Chat/contract';
++import { hindsightAcknowledgedAtom, hindsightDraftAtom } from '~/store/hindsight';
+ import {
+   getLocalStorageItems,
+   isNotFoundError,
+@@ -129,6 +130,8 @@ const useNewConvo = (index = 0) => {
+   const { setConversation } = store.useSetConversationAtom(index);
+   const [files, setFiles] = useAtom(filesFamily(index));
+   const setSubmission = useSetAtom(submissionByIndex(index));
++  const setHindsightDraft = useSetAtom(hindsightDraftAtom);
++  const setHindsightAcknowledged = useSetAtom(hindsightAcknowledgedAtom);
+   const { data: endpointsConfig = {} as TEndpointsConfig } = useGetEndpointsQuery();
+   const queryClient = useQueryClient();
+   const storedAgentId = getLocalStorageItems().lastConversationSetup?.agent_id;
+@@ -361,6 +364,10 @@ const useNewConvo = (index = 0) => {
+           !nextConversationId.startsWith('_'));
+       if (!keepsExistingDraft) {
+         renewNewConversationDraftToken(index);
++        if (index === 0) {
++          setHindsightDraft(false);
++          setHindsightAcknowledged(null);
++        }
+       }
+       pauseGlobalAudio();
+ 
+@@ -562,6 +569,8 @@ const useNewConvo = (index = 0) => {
+       setFiles,
+       agentsMap,
+       saveDrafts,
++      setHindsightDraft,
++      setHindsightAcknowledged,
+       mutateAsync,
+       startupConfig,
+       endpointsConfig,
+diff --git a/client/src/locales/en/translation.json b/client/src/locales/en/translation.json
+index ece65bff6..1c403fd20 100644
+--- a/client/src/locales/en/translation.json
++++ b/client/src/locales/en/translation.json
+@@ -468,6 +468,7 @@
+   "com_agents_file_search_disabled": "Agent must be created before uploading files for File Search.",
+   "com_agents_file_search_info": "Turns uploaded files into a searchable knowledge base. The agent retrieves the most relevant passages on demand, so it works well even with large document sets.",
+   "com_agents_filter_mine": "Only Agents I created",
++  "com_agents_hindsight_info": "Recalls your private Hindsight memory and saves every chat with this agent to it. Use a temporary chat to keep a conversation out.",
+   "com_agents_grid_announcement": "Showing {{count}} agents in {{category}} category",
+   "com_agents_instructions_placeholder": "The system instructions that the agent uses",
+   "com_agents_instructions_prompt_empty": "No prompts available",
+@@ -2541,6 +2542,8 @@
+   "com_ui_memories_partition_filter": "Filter memories by agent",
+   "com_ui_memories_personal": "Personal",
+   "com_ui_memory": "Memory",
++  "com_ui_hindsight": "Hindsight",
++  "com_ui_hindsight_update_error": "Could not change Hindsight memory for this chat. Showing the saved setting.",
+   "com_ui_memory_agent_badge": "Agent-scoped memory",
+   "com_ui_memory_already_exceeded": "Memory storage already full - exceeded by {{tokens}} tokens. Delete existing memories before adding new ones.",
+   "com_ui_memory_created": "Memory created successfully",
+diff --git a/client/src/store/hindsight.ts b/client/src/store/hindsight.ts
+new file mode 100644
+index 000000000..c23594720
+--- /dev/null
++++ b/client/src/store/hindsight.ts
+@@ -0,0 +1,25 @@
++import { atom } from 'jotai';
++import { createStorageAtom } from './jotai-utils';
++
++/**
++ * A new chat's own Hindsight choice before its first message. In memory only:
++ * never persisted, and reset on every conversation switch so new chats never
++ * inherit it.
++ */
++export const hindsightDraftAtom = atom(false);
++
++/**
++ * The conversation whose rendered Hindsight control currently shows On, if
++ * any. Submissions send `hindsightMemory: true` only for that conversation.
++ */
++export const hindsightAcknowledgedAtom = atom<string | null>(null);
++
++/**
++ * Whether the Hindsight badge stays in the composer while Off, set from the
++ * Tools menu pin like the other model-chat tools (`LAST_<TOOL>_TOGGLE_pinned`).
++ * A display preference only: it never turns Hindsight on for a chat.
++ */
++export const hindsightPinnedAtom = createStorageAtom<boolean>(
++  'LAST_HINDSIGHT_TOGGLE_pinned',
++  false,
++);
+diff --git a/packages/chat/src/react/chat/__tests__/turns.spec.tsx b/packages/chat/src/react/chat/__tests__/turns.spec.tsx
+index 957910f6a..a641c00ac 100644
+--- a/packages/chat/src/react/chat/__tests__/turns.spec.tsx
++++ b/packages/chat/src/react/chat/__tests__/turns.spec.tsx
+@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+ import {
+   QueryKeys,
+   Constants,
++  createPayload,
+   Providers,
+   EModelEndpoint,
+   CODE_ENVIRONMENT_DECISION_VERSION,
+@@ -161,6 +162,29 @@ describe('useTurns', () => {
+     expect(chat.store.get(launchedConversationFamily(0))).toBe(submission?.conversation);
+   });
+ 
++  it.each([true, false])(
++    'sends Hindsight consent only when this composer confirmed it (%s)',
++    (confirmed) => {
++      const readHindsightMemory = jest.fn(() => confirmed);
++      const chat = setup({
++        conversation: {
++          ...agentsConversation,
++          endpoint: EModelEndpoint.openAI,
++          agent_id: undefined,
++          model: 'gpt-4o',
++        },
++        services: { ...createTurnServices(), readHindsightMemory },
++      });
++
++      chat.turns.ask({ text: 'Next' });
++
++      expect(readHindsightMemory).toHaveBeenCalledWith(conversationId);
++      expect(createPayload(chat.submission()!).payload.hindsightMemory).toBe(
++        confirmed ? true : undefined,
++      );
++    },
++  );
++
+   it('leaves all turn state untouched until the host permits the send', () => {
+     const canSubmit = jest.fn(() => false);
+     const readCodeInputs = jest.fn(() => createTurnCodeInputs());
+diff --git a/packages/chat/src/react/chat/host.tsx b/packages/chat/src/react/chat/host.tsx
+index 8f488671e..f9797b1f6 100644
+--- a/packages/chat/src/react/chat/host.tsx
++++ b/packages/chat/src/react/chat/host.tsx
+@@ -97,6 +97,8 @@ export type TurnServices = {
+   readCodeInputs: () => TurnCodeInputs;
+   /** Refuses a send until the host's configuration and selected targets are ready. */
+   canSubmit?: (conversation: TConversation | null) => boolean;
++  /** Host-specific consent acknowledged by this conversation's composer. */
++  readHindsightMemory?: (conversationId: string) => boolean;
+   /** Moves the pane to the route a new chat starts from. */
+   openNewChat: (path: string) => void;
+   /** Marks composer files as submitted, so draft cleanup keeps them. */
+diff --git a/packages/chat/src/react/chat/turns.ts b/packages/chat/src/react/chat/turns.ts
+index 36d961181..59884642c 100644
+--- a/packages/chat/src/react/chat/turns.ts
++++ b/packages/chat/src/react/chat/turns.ts
+@@ -309,6 +309,9 @@ export function useTurns(
+       code: codeDecision.code,
+     });
+     const { submission, currentMsg, initialResponse, submissionMessages, fileEffects } = turn;
++    if (services.readHindsightMemory?.(convoKey) === true) {
++      submission.hindsightMemory = true;
++    }
+     conversationId = turn.conversationId;
+     logger.log('message_state', initialResponse);
+ 
+diff --git a/packages/data-provider/src/api-endpoints.ts b/packages/data-provider/src/api-endpoints.ts
+index f6d554a6f..d74dea8fa 100644
+--- a/packages/data-provider/src/api-endpoints.ts
++++ b/packages/data-provider/src/api-endpoints.ts
+@@ -62,6 +62,9 @@ export const balance = () => `${BASE_URL}/api/balance`;
+ export const userPlugins = () => `${BASE_URL}/api/user/plugins`;
+ 
+ export const deleteUser = () => `${BASE_URL}/api/user/delete`;
++export const hindsightAvailability = () => `${BASE_URL}/api/hindsight/availability`;
++export const hindsightConsent = (conversationId: string) =>
++  `${BASE_URL}/api/hindsight/consent/${encodeURIComponent(conversationId)}`;
+ export const codeEnvironments = () => `${BASE_URL}/api/code-environments`;
+ export const codeSetupAttempt = (attemptId: string) =>
+   `${codeEnvironments()}/setup/${encodeURIComponent(attemptId)}`;
+diff --git a/packages/data-provider/src/createPayload.ts b/packages/data-provider/src/createPayload.ts
+index 6d080df24..f2c836e6f 100644
+--- a/packages/data-provider/src/createPayload.ts
++++ b/packages/data-provider/src/createPayload.ts
+@@ -23,6 +23,7 @@ export default function createPayload(submission: t.TSubmission) {
+     conversation,
+     editedContent,
+     ephemeralAgent,
++    hindsightMemory,
+     endpointOption,
+     manualSkills,
+     codeApprovalMode,
+@@ -62,6 +63,7 @@ export default function createPayload(submission: t.TSubmission) {
+     conversationId,
+     isContinued: !!(isEdited && isContinued),
+     ephemeralAgent: s.isAssistantsEndpoint(endpoint) ? undefined : ephemeralAgent,
++    hindsightMemory: s.isAssistantsEndpoint(endpoint) ? undefined : hindsightMemory,
+     manualSkills: s.isAssistantsEndpoint(endpoint) ? undefined : manualSkills,
+     codeApprovalMode: s.isAssistantsEndpoint(endpoint) ? undefined : codeApprovalMode,
+     codeEnvironmentMode: s.isAssistantsEndpoint(endpoint) ? undefined : codeEnvironmentMode,
+diff --git a/packages/data-provider/src/data-service.ts b/packages/data-provider/src/data-service.ts
+index 92791db81..cbef6bc3a 100644
+--- a/packages/data-provider/src/data-service.ts
++++ b/packages/data-provider/src/data-service.ts
+@@ -2116,6 +2116,22 @@ export function deletePasskey({
+   return request.deleteWithOptions(endpoints.passkey(passkeyId), { data: { password } });
+ }
+ 
++/* Hindsight per-conversation memory */
++export const getHindsightAvailability = (): Promise<t.THindsightAvailability> => {
++  return request.get(endpoints.hindsightAvailability());
++};
++
++export const getHindsightConsent = (conversationId: string): Promise<t.THindsightConsent> => {
++  return request.get(endpoints.hindsightConsent(conversationId));
++};
++
++export const updateHindsightConsent = (
++  conversationId: string,
++  enabled: boolean,
++): Promise<t.THindsightConsentUpdate> => {
++  return request.put(endpoints.hindsightConsent(conversationId), { enabled });
++};
++
+ /* Memories */
+ export const getMemories = (): Promise<q.MemoriesResponse> => {
+   return request.get(endpoints.memories());
+diff --git a/packages/data-provider/src/keys.ts b/packages/data-provider/src/keys.ts
+index 6c1cfa07e..4ac80c75f 100644
+--- a/packages/data-provider/src/keys.ts
++++ b/packages/data-provider/src/keys.ts
+@@ -129,6 +129,9 @@ export enum QueryKeys {
+   pullRequestConnection = 'pullRequestConnection',
+   codeEnvironments = 'codeEnvironments',
+   codeSetupAttempt = 'codeSetupAttempt',
++  /* Hindsight per-conversation memory */
++  hindsightAvailability = 'hindsightAvailability',
++  hindsightConsent = 'hindsightConsent',
+   agentQueuedTurns = 'agentQueuedTurns',
+   /* Combined Pinned-section display order (favorites + pinned chats) */
+   pinnedOrder = 'pinnedOrder',
+@@ -158,6 +161,7 @@ export enum MutationKeys {
+   channelLinks = 'channelLinks',
+   resetToolApprovalGrants = 'resetToolApprovalGrants',
+   subagentControl = 'subagentControl',
++  updateHindsightConsent = 'updateHindsightConsent',
+   cancelBackgroundTasks = 'cancelBackgroundTasks',
+   enqueueAgentQueuedTurn = 'enqueueAgentQueuedTurn',
+   cancelAgentQueuedTurn = 'cancelAgentQueuedTurn',
+diff --git a/packages/data-provider/src/types.ts b/packages/data-provider/src/types.ts
+index 03f55b182..43309aba7 100644
+--- a/packages/data-provider/src/types.ts
++++ b/packages/data-provider/src/types.ts
+@@ -154,6 +154,12 @@ export type TPayload = Partial<TMessage> &
+     messages?: TMessages;
+     isTemporary: boolean;
+     ephemeralAgent?: TEphemeralAgent | null;
++    /**
++     * True only when this page displayed Hindsight memory as On for the chat
++     * (server-confirmed, or the new chat's own choice). The server can only
++     * narrow consent with it, never widen it.
++     */
++    hindsightMemory?: boolean;
+     editedContent?: TEditedContent | null;
+     /** Added conversation for multi-convo feature */
+     addedConvo?: TConversation;
+@@ -218,6 +224,8 @@ export type TSubmission = {
+   endpointOption: TEndpointOption;
+   clientTimestamp?: string;
+   ephemeralAgent?: TEphemeralAgent | null;
++  /** See `TPayload.hindsightMemory`. */
++  hindsightMemory?: boolean;
+   editedContent?: TEditedContent | null;
+   /**
+    * Length of the retained content prefix for an edited resubmission, captured
+@@ -1576,3 +1584,8 @@ export type TLangfusePromptSyncResult = {
+    *  possible outcome. */
+   complete?: boolean;
+ };
++
++/** Hindsight per-conversation memory: the owner's availability and a chat's consent. */
++export type THindsightAvailability = { available: boolean };
++export type THindsightConsent = { available: boolean; enabled: boolean };
++export type THindsightConsentUpdate = { enabled: boolean };

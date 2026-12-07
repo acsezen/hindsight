@@ -2,11 +2,7 @@
 
 Native memory lifecycle adapter for self-hosted [LibreChat](https://github.com/danny-avila/LibreChat): automatic per-turn memory injection and durable capture of completed exchanges into one private Hindsight bank, with owner-scoped read-only memory tools on the agent. Like LibreChat's own tools, Hindsight on a saved agent is a Tool Library entry that is on in every chat with that agent; in a plain model chat it is a per-chat switch that starts Off.
 
-> **Status: unpublished; pinned integration under validation.** Automatic retrieval and capture have been exercised in a pinned deployment. The dispatch repair passed real-handler, scripted SDK-graph and deployed-image checks; hands-on real-model acceptance remains separate. Earlier direct-tool checks alone did not establish model-invoked execution.
->
-> **Always-on for saved agents is unreleased.** It is covered by synthetic adapter, host and client tests only (stub Hindsight backend, in-memory MongoDB, scripted runs); no browser or real-model acceptance has been performed for it.
->
-> The runtime patch targets LibreChat **v0.8.8**, source tag `e8f3be08623663d4ad7f7241e693c94469b63bb0`, framework **4.0.1**, data-provider **0.8.527**. Its five original runtime files were hash-compared with the deployed image. Local core and host regression tests pass; this does not establish repaired-image or real-inference acceptance. The earlier `main` / framework 4.2.1 prototype is not the packaged host patch.
+> **Status: unpublished.** The **v0.8.9** candidate targets source commit `d4e85d2205c78413ee27d631d7e3b7313556f21d`, `@librechat/agents` **4.2.7**, and data-provider **0.8.531**. The previous v0.8.8 deployment exercised retrieval, capture, and model-invoked tool dispatch. Validate those paths again on the candidate before rollout.
 
 ## Design
 
@@ -24,7 +20,7 @@ Native memory lifecycle adapter for self-hosted [LibreChat](https://github.com/d
 Hindsight follows LibreChat's own split between agents and model chats: a saved agent's tools are set in the Agent Builder and apply to every chat with it, while a model chat picks tools per chat from the composer.
 
 - **Saved agents: the Tool Library entry.** Adding Hindsight to an agent (`hindsight` in `agent.tools`, offered only to the owner) turns it on in every chat with that agent, like the agent's other tools; there is no composer switch. Remove the entry, or use a temporary chat, to keep chats out. Like a plugin it follows LibreChat's `tools` agent capability: with `tools` off the card is hidden and an existing entry does nothing. Only server-loaded agent definitions count, never the request. Compare-model agents and sub-agents never get Hindsight.
-- **Model chats: the per-chat switch.** A plain model chat uses Hindsight only when switched On, from a Tools-menu item and badge, like LibreChat's other model-chat tools. The choice is stored server-side in `hindsightconsents` (`{user, conversationId, enabled, version, fence}`; no row is Off). New chats start Off and never inherit; a new chat's own choice is saved before its first message is processed. Forks, duplicates and imports get new IDs and start Off. A model chat's tool list never grants the agent basis, even if it names the entry. Without `tools` a model chat keeps memory but gets no read tools.
+- **Model chats: the per-chat switch.** A plain model chat uses Hindsight only when switched On, from the composer palette and its optional pinned chip. The choice is stored server-side in `hindsightconsents` (`{user, conversationId, enabled, version, fence}`; no row is Off). New chats start Off and never inherit; a new chat's own choice is saved before its first message is processed. Forks, duplicates and imports get new IDs and start Off. A model chat's tool list never grants the agent basis, even if it names the entry. Without `tools` a model chat keeps memory but gets no read tools.
 
 Each turn is admitted once, before the run starts, and only for the owner, in an interactive, non-temporary, non-compaction turn of a capable primary agent. A saved agent's turn is On when the primary carries the entry. A model chat's turn is On when the stored consent is On **and** the request carries `hindsightMemory: true` — what the page displayed; the request can only narrow consent, so old cached pages, API clients and surfaces without the control send nothing and are Off. Scheduled runs, triggers and sub-agent threads are always Off. The decision is written once to `hindsightturns` (with the capable agent IDs and its basis, `agent` or `consent`; older records are `consent`); a resumed turn uses only that record, narrowed to agents still capable, and an `agent` record only while the primary still carries the entry. The per-request admission is the only input to retrieval, tools, context and capture: an Off turn makes no Hindsight request and queues no capture, and an agent object reused from an On turn loses its Hindsight tools. Capture applies only to the admitted conversation; a model chat's capture also requires the consent version to be unchanged since admission.
 
@@ -60,7 +56,7 @@ hindsight:
 
 ## Local image packaging
 
-The installer changes only nine version-pinned runtime JavaScript paths (`patches/librechat-v0.8.8.json`; seven edited stock files plus two added files). The composer controls are in the browser bundle, which the stock image ships prebuilt: the Dockerfile's `client-build` stage rebuilds `client/dist` from the image's own LibreChat source (`librechat-source.tar`, SHA-256 checked) plus `patches/librechat-v0.8.8-client.patch` (SHA-256 checked), and replaces the stock bundle. Tool execution composes LibreChat's upstream loader callback; it does not modify the agents SDK or generic tool registry. It does not read or modify application YAML, secrets, databases, or compiled schemas. It preflights all source hashes and dependencies before writes, rejects symlinked source paths, and links the addon into the application's `node_modules`. Do not run `--apply` against a serving application.
+The installer changes only nine version-pinned runtime JavaScript paths (`patches/librechat-v0.8.9.json`; seven edited stock files plus two added files). The Dockerfile's `client-build` stage rebuilds the data-provider, client, and chat packages for the browser from the pinned source archive and `patches/librechat-v0.8.9-client.patch`. It checks both SHA-256 hashes and replaces the stock `client/dist` bundle. Tool execution composes LibreChat's upstream loader callback; it does not modify the agents SDK or generic tool registry. It does not read or modify application YAML, secrets, databases, or compiled schemas. It preflights all source hashes and dependencies before writes, rejects symlinked source paths, and links the addon into the application's `node_modules`. Do not run `--apply` against a serving application.
 
 ```bash
 npm ci --ignore-scripts
@@ -72,8 +68,8 @@ mkdir -p build-context
 npm pack --ignore-scripts --pack-destination build-context
 mv build-context/vectorize-io-hindsight-librechat-0.1.0.tgz build-context/hindsight-librechat.tgz
 cp package-lock.json build-context/
-git -C <librechat checkout> archive --format=tar e8f3be08623663d4ad7f7241e693c94469b63bb0 > build-context/librechat-source.tar
-docker build -f deploy/Dockerfile -t librechat-hindsight:0.1.0 build-context
+git -C <librechat checkout> archive --format=tar d4e85d2205c78413ee27d631d7e3b7313556f21d > build-context/librechat-source.tar
+docker build -f deploy/Dockerfile -t librechat-hindsight:0.1.0-lc-v0.8.9 build-context
 ```
 
 The Dockerfile pins the observed stock image digest, uses the matching lockfile with `npm ci --omit=dev --ignore-scripts`, and preserves its runtime user, working directory and command. Build on a workstation or CI runner, not on the production host. An unknown source/framework version fails closed instead of applying a speculative patch. Docker image build/start and real-inference acceptance remain rollout gates.
@@ -104,8 +100,8 @@ A fixed bank and owner checks are application routing controls, not bank-scoped 
 - `src/tools.ts` — the 8 read-only tool definitions
 - `src/loader.ts` — isolated namespace handling around the unchanged native config loader
 - `src/installer.ts` / `src/install.ts` — read-only preflight and explicit build-time application
-- `patches/librechat-v0.8.8.json` — version-pinned source hashes and edits
-- `patches/librechat-v0.8.8-client.patch` — composer, Tools-menu and Tool Library changes for the client build
+- `patches/librechat-v0.8.9.json` — version-pinned source hashes and edits
+- `patches/librechat-v0.8.9-client.patch` — composer palette, chat submission, and Tool Library changes for the browser build
 - `tests/lifecycle.test.ts` — lifecycle and consent tests against a stub HTTP server and in-memory MongoDB
 - `tests/consent.test.ts` — consent store semantics against in-memory MongoDB
 - `tests/transcript.test.ts` — branch walk and append/replace planning
